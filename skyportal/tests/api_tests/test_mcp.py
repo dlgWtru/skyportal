@@ -2001,3 +2001,97 @@ def test_mcp_names_the_richer_record_and_checks_drafts_against_it(
         f["claim"] for f in check["findings"]
     ]
     assert "(forced photometry, not an alert)" in check["facts_text"]
+
+
+# ─── Privilege boundaries ───────────────────────────────────────────────────
+
+# Values planted in a source's records, so a tool's output shows whether that
+# source's data reached the caller.
+RA_MARKER = 123.4567
+MAG_MARKER = 16.3579
+FLUX_MARKER = 271.828
+
+
+@pytest.fixture()
+def group_source(super_admin_token, public_group, ztf_camera, lris):
+    """A source of public_group with a marked comment, photometry and spectrum."""
+    obj_id = str(uuid.uuid4())
+    comment = f"boundary marker {uuid.uuid4()}"
+    group_ids = [public_group.id]
+    for name, args in (
+        ("post_source", {"id": obj_id, "ra": RA_MARKER, "dec": 12.0}),
+        ("post_comment", {"obj_id": obj_id, "text": comment}),
+        (
+            "post_photometry",
+            {
+                "obj_id": obj_id,
+                "instrument_id": ztf_camera.id,
+                "mjd": [58000.0, 58001.0, 58002.0],
+                "filter": "ztfg",
+                "magsys": "ab",
+                "mag": [MAG_MARKER, 16.5, 16.7],
+                "magerr": [0.05, 0.05, 0.05],
+                "limiting_mag": 21.0,
+            },
+        ),
+        (
+            "post_spectrum",
+            {
+                "obj_id": obj_id,
+                "instrument_id": lris.id,
+                "observed_at": "2020-01-10T00:00:00",
+                "wavelengths": [664, 665, 666],
+                "fluxes": [FLUX_MARKER, 232.1, 235.3],
+            },
+        ),
+    ):
+        is_error, text, _ = call_tool(
+            name, {**args, "group_ids": group_ids}, super_admin_token
+        )
+        assert not is_error, text
+    markers = [str(RA_MARKER), str(MAG_MARKER), str(FLUX_MARKER), comment]
+    return {"obj_id": obj_id, "markers": markers}
+
+
+# Arguments that point each read tool at group_source.
+SOURCE_READS = {
+    "get_sources": lambda s: {"obj_id": s["obj_id"]},
+    "get_photometry": lambda s: {"obj_id": s["obj_id"], "format": "mag"},
+    "get_spectra": lambda s: {"obj_id": s["obj_id"]},
+    "get_comments": lambda s: {"obj_id": s["obj_id"]},
+    "analyze_light_curve": lambda s: {"obj_id": s["obj_id"]},
+}
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        pytest.param(
+            name,
+            marks=pytest.mark.xfail(
+                strict=True,
+                reason="Obj rows are readable by any user, so the object record "
+                "(position, redshift, TNS name) of another group's source is "
+                "returned; its comments and photometry are not. To confirm with "
+                "the team whether this is intended.",
+            ),
+        )
+        if name == "get_sources"
+        else name
+        for name in sorted(SOURCE_READS)
+    ],
+)
+def test_mcp_read_tool_hides_another_groups_source(
+    name, group_source, view_only_token, view_only_token_group2
+):
+    args = SOURCE_READS[name](group_source)
+    markers = group_source["markers"]
+
+    # A member sees the data, so an empty answer below means it was withheld
+    is_error, text, _ = call_tool(name, args, view_only_token)
+    assert not is_error, text
+    assert any(m in text for m in markers), text
+
+    _, text, _ = call_tool(name, args, view_only_token_group2)
+    leaked = [m for m in markers if m in text]
+    assert not leaked, f"{name} showed another group's data: {text[:500]}"
