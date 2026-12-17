@@ -35,8 +35,12 @@ const baseSx = (theme: any) => ({
   borderRadius: 1,
   overflow: "hidden",
   "& .MuiDataGrid-cell": {
-    padding: "0.5rem 0.75rem",
+    paddingInline: "0.75rem",
     borderColor: theme.palette.divider,
+  },
+  "& .MuiDataGrid-row--dynamicHeight > .MuiDataGrid-cell": {
+    paddingBlock: "0.5rem",
+    alignContent: "center",
   },
   "& .MuiDataGrid-columnHeaders": {
     borderBottom: `1px solid ${theme.palette.divider}`,
@@ -137,6 +141,7 @@ export const DataGridToolbar = ({
   showExport = true,
   showExpandAll = false,
   quickFilterTestId,
+  leading,
   trailing,
   onClose,
   closeTestId,
@@ -149,6 +154,8 @@ export const DataGridToolbar = ({
   showExport?: boolean;
   showExpandAll?: boolean;
   quickFilterTestId?: string;
+  // Rendered after the title, before the column/filter/export icons.
+  leading?: any;
   // Rendered after the search box, at the right end of the toolbar.
   trailing?: any;
   onClose?: () => void;
@@ -163,6 +170,7 @@ export const DataGridToolbar = ({
         <Box sx={{ flexGrow: 1 }} />
       </>
     )}
+    {leading}
     {showExpandAll && <ExpandAllButton />}
     {showColumns && (
       <Tooltip title="Columns">

@@ -57,6 +57,7 @@ export interface TrackLookup {
   } | null;
   detections: TrackEpoch[];
   members_withheld: number;
+  known_object?: KnownObjectVerdict | null;
 }
 
 export interface TrackMPCSubmission {
@@ -104,6 +105,7 @@ export interface KnownObjectVerdict {
   matches: KnownObjectMatch[];
   nearby: KnownObjectMatch[];
   errors: string[];
+  throttled?: boolean;
   reason: string;
 }
 
@@ -204,6 +206,7 @@ export const movingObjectTrackApi = skyportalApi.injectEndpoints({
         exclude_candids?: string[];
         psv?: string | undefined;
         submission_type: "regular" | "neo_candidate" | "new_comet";
+        known_object_reviewed?: boolean;
       }
     >({
       query: ({ trackId, ...body }) => ({

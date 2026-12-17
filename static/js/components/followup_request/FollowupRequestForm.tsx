@@ -6,6 +6,11 @@ import Dialog from "@mui/material/Dialog";
 import DialogActions from "@mui/material/DialogActions";
 import DialogContent from "@mui/material/DialogContent";
 import DialogTitle from "@mui/material/DialogTitle";
+import FormControl from "@mui/material/FormControl";
+import FormHelperText from "@mui/material/FormHelperText";
+import InputLabel from "@mui/material/InputLabel";
+import MenuItem from "@mui/material/MenuItem";
+import Select from "@mui/material/Select";
 import Tooltip from "@mui/material/Tooltip";
 import Typography from "@mui/material/Typography";
 import HelpOutlineIcon from "@mui/icons-material/HelpOutlineOutlined";
@@ -35,6 +40,8 @@ import { allocationLabel } from "../../utils/format";
 import VlaFollowupButton, { type VlaRubinAlert } from "./VlaFollowupButton";
 import { MatchingSourceWarning } from "../source/AssociatedObjs";
 import AwaitingWarning from "../classification_queue/AwaitingWarning";
+import { ASSIGNMENT_PURPOSES } from "../observing_run/AssignmentForm";
+import EmptyText from "../EmptyText";
 
 dayjs.extend(relativeTime);
 dayjs.extend(utc);
@@ -95,15 +102,29 @@ const followupTemplates = {
   FieldTemplate: FollowupFieldTemplate,
 };
 
+// A required choice like a science case must not preselect its first option.
+const defaultFormStateBehavior = { constAsDefaults: "skipOneOf" } as const;
+
 const FIELDS =
   "& form.rjsf > .rjsf-field-object > .MuiFormControl-root > .MuiGrid-container";
+const ITEM_FIELDS =
+  "& .rjsf-field-array .rjsf-field-object > .MuiFormControl-root > .MuiGrid-container";
 const formGridSx = {
   [FIELDS]: {
     display: "grid",
     gridTemplateColumns: "repeat(auto-fill, minmax(16rem, 1fr))",
     columnGap: 2,
   },
-  [`${FIELDS} > .MuiGrid-root`]: { width: "auto", maxWidth: "none" },
+  [ITEM_FIELDS]: {
+    display: "grid",
+    gridTemplateColumns: "repeat(auto-fill, minmax(14rem, 1fr))",
+    columnGap: 2,
+    marginTop: 0,
+  },
+  [`${FIELDS} > .MuiGrid-root, ${ITEM_FIELDS} > .MuiGrid-root`]: {
+    width: "auto",
+    maxWidth: "none",
+  },
   [`${FIELDS} > .MuiGrid-root:has(.rjsf-field-array, textarea)`]: {
     gridColumn: "1 / -1",
   },
@@ -144,6 +165,7 @@ const FollowupRequestForm = ({
   const [selectedAllocationId, setSelectedAllocationId] =
     useState(defaultAllocationId);
   const [selectedGroupIds, setSelectedGroupIds] = useState<any[] | null>(null);
+  const [purpose, setPurpose] = useState("");
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [requestToConfirm, setRequestToConfirm] = useState<any>(null);
 
@@ -177,11 +199,11 @@ const FollowupRequestForm = ({
 
   if (!allocation) {
     return (
-      <Typography variant="body2" sx={{ color: "text.secondary" }}>
+      <EmptyText section>
         {isForcedPhotometry
-          ? "No forced photometry allocation available"
-          : "No follow-up allocation available"}
-      </Typography>
+          ? "No forced photometry allocation available."
+          : "No follow-up allocation available."}
+      </EmptyText>
     );
   }
   if (!allGroups.length || !telescopeList.length || !instrumentList.length) {
@@ -206,6 +228,7 @@ const FollowupRequestForm = ({
       onChange={(value) => {
         setSelectedAllocationId(value);
         setSelectedGroupIds(null);
+        setPurpose("");
       }}
       renderOptionContent={(option) => (
         <>
@@ -277,6 +300,8 @@ const FollowupRequestForm = ({
     methodsImplemented,
     [schemaKey]: baseSchema,
   } = instrumentParams;
+  const showPurposeSelect =
+    !isForcedPhotometry && baseSchema?.properties?.purpose == null;
 
   const submitFollowupRequest = async (formData: any) => {
     setIsSubmitting(true);
@@ -284,11 +309,13 @@ const FollowupRequestForm = ({
       obj_id,
       allocation_id: allocation.id,
       target_group_ids: groupIds,
+      ...(showPurposeSelect && { purpose: purpose || null }),
       payload: isForcedPhotometry
         ? { ...formData, request_type: "forced_photometry" }
         : formData,
     });
     if (!error) {
+      setPurpose("");
       dispatch(
         data?.request_status?.startsWith("rejected")
           ? showNotification("Request has been rejected.", "warning")
@@ -339,7 +366,7 @@ const FollowupRequestForm = ({
 
   let schema = baseSchema;
   const { start_date, end_date } = baseSchema?.properties ?? {};
-  if (start_date && end_date) {
+  if (start_date?.default && end_date?.default) {
     const now = Date.now();
     const [start, end] = isForcedPhotometry
       ? [now - 30 * DAY_MS, now]
@@ -376,7 +403,7 @@ const FollowupRequestForm = ({
           display: "flex",
           flexWrap: "wrap",
           gap: 1,
-          alignItems: "center",
+          alignItems: "flex-start",
           justifyContent: "space-between",
         }}
       >
@@ -385,6 +412,30 @@ const FollowupRequestForm = ({
           setGroupIDs={setSelectedGroupIds}
           groupIDs={groupIds}
         />
+        {showPurposeSelect && (
+          <FormControl size="small" sx={{ minWidth: 160 }}>
+            <InputLabel id="followupRequestPurposeLabel">Purpose</InputLabel>
+            <Select
+              labelId="followupRequestPurposeLabel"
+              label="Purpose"
+              value={purpose}
+              onChange={(e) => setPurpose(e.target.value)}
+              data-testid="followupRequestPurposeSelect"
+            >
+              <MenuItem value="">None</MenuItem>
+              {ASSIGNMENT_PURPOSES.map(({ value, label }) => (
+                <MenuItem value={value} key={value}>
+                  {label}
+                </MenuItem>
+              ))}
+            </Select>
+            {purpose === "classification" && (
+              <FormHelperText>
+                Withdrawn once the source is classified
+              </FormHelperText>
+            )}
+          </FormControl>
+        )}
         <Tooltip
           title={
             allocation.validity_ranges?.length
@@ -393,7 +444,9 @@ const FollowupRequestForm = ({
                     key={range.start_date}
                     color={rangeIsActive(range) ? "lightgreen" : "default"}
                   >
-                    {`${utcString(range.start_date)} - ${utcString(range.end_date)}`}
+                    {`${utcString(range.start_date)} - ${utcString(
+                      range.end_date,
+                    )}`}
                   </Typography>
                 ))
               : "No validity ranges defined for this allocation."
@@ -404,6 +457,7 @@ const FollowupRequestForm = ({
             label="Validity Ranges"
             size="small"
             icon={<HelpOutlineIcon />}
+            sx={{ mt: 1 }}
           />
         </Tooltip>
       </Box>
@@ -423,6 +477,7 @@ const FollowupRequestForm = ({
           uiSchema={uiSchema}
           templates={followupTemplates}
           fields={localeSafeFields}
+          experimental_defaultFormStateBehavior={defaultFormStateBehavior}
           customValidate={validate}
           onSubmit={handleSubmit}
           disabled={isSubmitting}

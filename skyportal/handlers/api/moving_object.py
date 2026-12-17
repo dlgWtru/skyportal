@@ -11,14 +11,24 @@ from skyportal_py_models.moving_objects import (
     MovingObjectTrackMPCPostBody,
     MovingObjectTrackPostBody,
 )
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import joinedload
 from tornado.ioloop import IOLoop
 
 from baselayer.app.access import auth_or_token
 from baselayer.app.env import load_env
 from baselayer.app.flow import Flow
+from baselayer.app.models import db_engine
+from baselayer.log import make_log
 
-from ...models import Broker, Instrument, Obj, SharingService, SharingServiceSubmission
+from ...models import (
+    Broker,
+    Instrument,
+    Obj,
+    SharingService,
+    SharingServiceSubmission,
+    TrackKnownObjectCheck,
+)
 from ...utils.moving_object_track import (
     NotMeasurable,
     band_flux_agreements,
@@ -42,6 +52,9 @@ from ..base import BaseHandler
 from .broker import alert_permissions_async
 
 _, cfg = load_env()
+log = make_log("api/moving_object")
+
+KNOWN_OBJECT_MAX_AGE_HOURS = 24
 
 
 class MovingObjectFollowupHandler(BaseHandler):
@@ -206,6 +219,47 @@ async def known_object_check(user, broker, detections, survey, session):
     )
 
 
+def track_candids(detections):
+    return sorted(str(d["candid"]) for d in detections)
+
+
+def store_known_object(broker_id, survey, track_id, detections, verdict):
+    stmt = insert(TrackKnownObjectCheck).values(
+        broker_id=broker_id,
+        survey=survey,
+        track_id=track_id,
+        candids=track_candids(detections),
+        verdict=verdict,
+    )
+    stmt = stmt.on_conflict_do_update(
+        index_elements=["broker_id", "survey", "track_id"],
+        set_={c: stmt.excluded[c] for c in ("candids", "verdict", "modified")},
+    )
+    with sa.orm.Session(db_engine()) as session:
+        session.execute(stmt)
+        session.commit()
+
+
+async def recent_known_object(session, broker_id, survey, track):
+    """The JPL verdict on the track as it stands, or None when it has to be asked again."""
+    stored = (
+        await session.execute(
+            sa.select(
+                TrackKnownObjectCheck.candids, TrackKnownObjectCheck.verdict
+            ).where(
+                TrackKnownObjectCheck.broker_id == broker_id,
+                TrackKnownObjectCheck.survey == survey,
+                TrackKnownObjectCheck.track_id == track["id"],
+                TrackKnownObjectCheck.modified
+                > arrow.utcnow().shift(hours=-KNOWN_OBJECT_MAX_AGE_HOURS).naive,
+            )
+        )
+    ).first()
+    if stored and stored.candids == track_candids(track["detections"]):
+        return stored.verdict
+    return None
+
+
 class MovingObjectTrackHandler(BaseHandler):
     @auth_or_token
     async def post(self, *, body: MovingObjectTrackPostBody = None):
@@ -355,6 +409,8 @@ class MovingObjectTrackLookupHandler(BaseHandler):
 
           Detections the requester's streams do not cover are omitted and
           counted, so a partially visible track cannot pass for a short one.
+          The last JPL verdict on these same detections comes as known_object,
+          unless it is more than 24 hours old.
         tags:
           - moving objects
         responses:
@@ -400,6 +456,9 @@ class MovingObjectTrackLookupHandler(BaseHandler):
                 )
             except Exception as e:
                 return self.error(f"Error fetching track from {broker.name}: {e}")
+            data["known_object"] = await recent_known_object(
+                session, broker.id, survey, data
+            )
             return self.success(data=data)
 
 
@@ -412,7 +471,8 @@ class MovingObjectTrackKnownHandler(BaseHandler):
         description: |
           Start a JPL check of whether a track is an already-known small body
           and return at once, since JPL takes minutes to answer. The verdict is
-          pushed to the requester's browser as skyportal/TRACK_KNOWN_OBJECT.
+          pushed to the requester's browser as skyportal/TRACK_KNOWN_OBJECT,
+          and kept for the track lookup when the check ran.
         tags:
           - moving objects
         responses:
@@ -454,6 +514,7 @@ class MovingObjectTrackKnownHandler(BaseHandler):
             check = await known_object_check(
                 self.current_user, broker, track["detections"], body.survey, session
             )
+            broker_id = broker.id
 
         def run():
             try:
@@ -467,6 +528,17 @@ class MovingObjectTrackKnownHandler(BaseHandler):
                     "errors": [str(e)],
                     "reason": f"the check failed: {e}",
                 }
+            if verdict["known"] is not None:
+                try:
+                    store_known_object(
+                        broker_id,
+                        body.survey,
+                        track["id"],
+                        track["detections"],
+                        verdict,
+                    )
+                except Exception as e:
+                    log(f"Could not keep the JPL verdict on {track_id}: {e}")
             Flow().push(
                 user_id,
                 "skyportal/TRACK_KNOWN_OBJECT",
@@ -611,6 +683,10 @@ class MovingObjectTrackMPCHandler(BaseHandler):
           Queue a vetted track for the Minor Planet Center, filed under the
           requester's name with the sharing service's MPC header. The PSV is
           fixed now, so the MPC receives what the reviewer previewed.
+
+          Refused when the track is a known object, or when JPL has not been
+          asked about it in the last 24 hours, unless known_object_reviewed is
+          set.
         tags:
           - moving objects
         responses:
@@ -671,6 +747,25 @@ class MovingObjectTrackMPCHandler(BaseHandler):
                     f"{track['id']} is already {existing.mpc_status} to the MPC "
                     f"(submission {existing.id})."
                 )
+
+            if not body.known_object_reviewed:
+                if track["designation"]:
+                    return self.error(
+                        f"{track['id']} is already known as {track['designation']}."
+                    )
+                verdict = await recent_known_object(
+                    session, body.broker_id, body.survey, track
+                )
+                if verdict is None:
+                    return self.error(
+                        f"{track['id']} was not checked against JPL in the last "
+                        f"{KNOWN_OBJECT_MAX_AGE_HOURS} hours. Reload the page and "
+                        "check it again."
+                    )
+                if verdict["known"]:
+                    return self.error(
+                        f"{track['id']} is known to JPL: {verdict['reason']}."
+                    )
 
             submission = SharingServiceSubmission(
                 sharing_service_id=sharing_service.id,

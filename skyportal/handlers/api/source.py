@@ -127,7 +127,19 @@ from ...utils.scout_ephemeris import (
 )
 from ...utils.scout_ingest import ANNOTATION_ORIGIN as SCOUT_ANNOTATION_ORIGIN
 from ...utils.sizeof import SIZE_WARNING_THRESHOLD, sizeof
-from ...utils.survey import instrument_name, survey_from_object_id
+from ...utils.survey import (
+    instrument_name,
+    match_radius_arcsec,
+    survey_from_object_id,
+)
+from ...utils.sync_marker import (
+    SyncMarkerRefused,
+    assert_marker_scoped_to_link,
+    expect_marker_kind,
+    refuse_own_marker,
+    require_bot_for_marker,
+    resolve_sync_bot_link,
+)
 from ...utils.thumbnail import latest_thumbnails
 from ..base import BaseHandler
 from .broker import get_gaia_broker
@@ -152,6 +164,7 @@ ObjId = Annotated[
 
 MAX_SOURCES_PER_PAGE = 500
 MAX_NUM_DAYS_USING_LOCALIZATION = 31 * 12 * 10  # 10 years
+DUPLICATE_RADIUS_ARCSEC = 4.0
 _, cfg = load_env()
 PHOT_DETECTION_THRESHOLD = cfg["misc.photometry_detection_threshold_nsigma"]
 log = make_log("api/source")
@@ -481,7 +494,7 @@ async def get_source(
             return list({galaxy.name for galaxy in galaxies}) if galaxies else None
 
     async def _duplicates():
-        # nearby objects (within 4 arcsecs)
+        # nearby objects (within DUPLICATE_RADIUS_ARCSEC, less for space-based pairs)
         # Coincidence with a moving object is a transit, not a duplicate: it is
         # only ever at these coordinates at this epoch.
         if s.is_roid:
@@ -489,7 +502,7 @@ async def get_source(
         async with AsyncVerifiedSession(user) as dsession:
             duplicate_objs = (
                 Obj.select(user)
-                .where(Obj.within(point, 4 / 3600))
+                .where(Obj.within(point, DUPLICATE_RADIUS_ARCSEC / 3600))
                 .where(Obj.id != s.id)
                 # ... and a moving object passing through is not a duplicate of
                 # whatever it passed. `isnot(True)` also covers pre-existing nulls.
@@ -517,7 +530,15 @@ async def get_source(
                 dup["separation"] = (
                     great_circle_distance(s.ra, s.dec, dup["ra"], dup["dec"]) * 3600
                 )  # arcsec
-            return sorted(duplicates, key=lambda x: x["separation"])
+            return sorted(
+                (
+                    dup
+                    for dup in duplicates
+                    if dup["separation"]
+                    <= match_radius_arcsec(s.id, dup["obj_id"], DUPLICATE_RADIUS_ARCSEC)
+                ),
+                key=lambda x: x["separation"],
+            )
 
     (
         source_info["followup_requests"],
@@ -858,6 +879,7 @@ async def get_source(
                 if source_table_row.saved_by is not None
                 else None
             )
+            group["sync_marker"] = source_table_row.sync_marker
     if include_color_mag:
         source_info["color_magnitude"] = get_color_mag(annotations)
 
@@ -966,6 +988,7 @@ async def get_source(
                         "obj_id": req.obj_id,
                         "survey": survey_from_object_id(req.obj_id),
                         "status": req.status,
+                        "purpose": req.purpose,
                         "payload": req.payload,
                         "created_at": req.created_at,
                         "allocation": {
@@ -1075,6 +1098,17 @@ async def post_source_async(data, user_id, session, refresh_source=True):
             "You must belong to one or more groups before you can add sources."
         )
 
+    marker = data.pop("sync_marker", None)
+    if marker is not None:
+        bot_link = await resolve_sync_bot_link(session, session.user_or_token)
+        try:
+            require_bot_for_marker(marker, bot_link)
+            refuse_own_marker(marker)
+            expect_marker_kind(marker, "source")
+            assert_marker_scoped_to_link(marker, bot_link)
+        except SyncMarkerRefused as exc:
+            raise AttributeError(str(exc)) from exc
+
     group_ids = data.pop("group_ids", None)
     if group_ids is None:
         group_ids = user_group_ids
@@ -1098,6 +1132,11 @@ async def post_source_async(data, user_id, session, refresh_source=True):
         raise AttributeError(
             "Invalid group_ids field. Please specify at least "
             "one valid group ID that you belong to."
+        )
+
+    if marker is not None and len(group_ids) != 1:
+        raise AttributeError(
+            "sync_marker requires exactly one group_id (one sync-link, one row)."
         )
 
     ignore_if_in_group_ids = {}
@@ -1259,7 +1298,30 @@ async def post_source_async(data, user_id, session, refresh_source=True):
                 raise AttributeError(
                     f"User does not have power to save to group with ID {group.id}."
                 )
-        if source is not None:
+        if marker is not None:
+            # Sync path: find the row by marker first (retries, updates) and
+            # leave a pre-existing local row untouched (design: "left as it is").
+            marked_source = await session.scalar(
+                sa.select(Source).where(
+                    Source.sync_marker == marker, Source.group_id == group.id
+                )
+            )
+            if marked_source is not None:
+                # Retry is a no-op: a local unsave must stick until the sender
+                # starts sending an explicit active flag.
+                pass
+            elif source is not None:
+                pass
+            else:
+                session.add(
+                    Source(
+                        obj_id=obj.id,
+                        group_id=group.id,
+                        saved_by_id=saver_per_group_id[group.id].id,
+                        sync_marker=marker,
+                    )
+                )
+        elif source is not None:
             if not source.active:
                 source.saved_by_id = saver_per_group_id[group.id].id
             source.active = True
@@ -1275,9 +1337,11 @@ async def post_source_async(data, user_id, session, refresh_source=True):
     await session.commit()
 
     groups = [group for group in groups if group.id not in not_saved_to_group_ids]
-    # Skip the per-group publishing checks (two queries each) unless some
-    # auto-publishing is actually configured for these groups.
-    if await any_group_auto_publishes(session, [group.id for group in groups]):
+    # Skip auto-publish on sync copies (sender already did) and on groups with
+    # no publishing configured (saves two queries per group otherwise).
+    if marker is None and await any_group_auto_publishes(
+        session, [group.id for group in groups]
+    ):
         publish_to = ["TNS", "Hermes", "TROVE", "Public page"]
         for group in groups:
             await auto_source_publishing_async(
@@ -1968,6 +2032,12 @@ class SourceHandler(BaseHandler):
 
         data = body.model_dump(exclude_unset=True)
         refresh_source = data.pop("refresh_source", True)
+        # Marked path: capture target group now; the sync service needs 'active' in the reply.
+        marked_group_id = None
+        if data.get("sync_marker") is not None:
+            group_ids = data.get("group_ids") or []
+            if len(group_ids) == 1:
+                marked_group_id = int(group_ids[0])
 
         async with self.AsyncSession() as session:
             try:
@@ -1983,6 +2053,16 @@ class SourceHandler(BaseHandler):
                 }
                 if len(warnings) > 0:
                     response_data["warnings"] = warnings
+                if marked_group_id is not None:
+                    active = await session.scalar(
+                        sa.select(Source.active).where(
+                            Source.obj_id == obj_id,
+                            Source.group_id == marked_group_id,
+                        )
+                    )
+                    response_data["active"] = (
+                        bool(active) if active is not None else False
+                    )
                 return self.success(data=response_data)
             except Exception as e:
                 return self.error(f"Failed to post source: {str(e)}")

@@ -5,6 +5,7 @@ import Select from "@mui/material/Select";
 import InputLabel from "@mui/material/InputLabel";
 import TextField from "@mui/material/TextField";
 import FormControl from "@mui/material/FormControl";
+import FormHelperText from "@mui/material/FormHelperText";
 import MenuItem from "@mui/material/MenuItem";
 import Box from "@mui/material/Box";
 import MuiLink from "@mui/material/Link";
@@ -19,6 +20,7 @@ import { observingRunTitle } from "./ObservingRunTitle";
 import { MatchingSourceWarning } from "../source/AssociatedObjs";
 import AwaitingWarning from "../classification_queue/AwaitingWarning";
 import { useGetInstrumentsQuery } from "../../ducks/instruments";
+import EmptyText from "../EmptyText";
 
 dayjs.extend(utc);
 
@@ -57,32 +59,17 @@ const AssignmentForm = ({
 
   if (upcomingObservingRuns.length === 0) {
     return (
-      <Box
-        sx={{
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 2,
-          px: 2,
-          py: 1.5,
-          border: 1,
-          borderStyle: "dashed",
-          borderColor: "divider",
-          borderRadius: 1,
-          color: "text.secondary",
-          fontSize: "0.875rem",
-        }}
-      >
+      <EmptyText section>
         No upcoming observing run to assign this source to.
         <MuiLink
           component={Link}
           to="/runs"
           underline="none"
-          sx={{ fontWeight: 600, whiteSpace: "nowrap" }}
+          sx={{ ml: 1, fontWeight: 500 }}
         >
-          Observing runs
+          See observing runs
         </MuiLink>
-      </Box>
+      </EmptyText>
     );
   }
 
@@ -117,7 +104,7 @@ const AssignmentForm = ({
             md: "minmax(0, 3fr) 7rem 10rem minmax(0, 2fr) auto",
           },
           gap: 1.5,
-          alignItems: "center",
+          alignItems: "start",
           pt: 1,
         }}
       >
@@ -199,21 +186,28 @@ const AssignmentForm = ({
             name="purpose"
             control={control}
             render={({ field: { onChange, value } }) => (
-              <Select
-                labelId="purposeSelect"
-                label="Purpose"
-                onChange={onChange}
-                value={value}
-                size="small"
-                data-testid="assignmentPurposeSelect"
-              >
-                <MenuItem value="">None</MenuItem>
-                {ASSIGNMENT_PURPOSES.map(({ value: purpose, label }) => (
-                  <MenuItem value={purpose} key={purpose}>
-                    {label}
-                  </MenuItem>
-                ))}
-              </Select>
+              <>
+                <Select
+                  labelId="purposeSelect"
+                  label="Purpose"
+                  onChange={onChange}
+                  value={value}
+                  size="small"
+                  data-testid="assignmentPurposeSelect"
+                >
+                  <MenuItem value="">None</MenuItem>
+                  {ASSIGNMENT_PURPOSES.map(({ value: purpose, label }) => (
+                    <MenuItem value={purpose} key={purpose}>
+                      {label}
+                    </MenuItem>
+                  ))}
+                </Select>
+                {value === "classification" && (
+                  <FormHelperText>
+                    Withdrawn once the source is classified
+                  </FormHelperText>
+                )}
+              </>
             )}
           />
         </FormControl>

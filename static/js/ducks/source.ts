@@ -470,6 +470,28 @@ export const sourceApi = skyportalApi.injectEndpoints({
       }),
       invalidatesTags: (_result, _error, { sourceID }) => sourceTag(sourceID),
     }),
+    getSourceAllocationTriggers: build.query<
+      { allocation_id: number; triggered: boolean }[],
+      string
+    >({
+      query: (sourceId) => `api/sources/${sourceId}/triggers`,
+      providesTags: (_result, _error, sourceId) => sourceTag(sourceId),
+    }),
+    setSourceAllocationTrigger: build.mutation<
+      unknown,
+      { sourceId: string; allocationID: number; triggered: boolean | null }
+    >({
+      query: ({ sourceId, allocationID, triggered }) => ({
+        url: `api/sources/${sourceId}/triggers/${allocationID}`,
+        ...(triggered === null
+          ? { method: "DELETE" }
+          : {
+              method: "PUT",
+              body: { triggered },
+            }),
+      }),
+      invalidatesTags: (_result, _error, { sourceId }) => sourceTag(sourceId),
+    }),
     addSourceLabels: build.mutation<
       any,
       { id: number | string; data: Record<string, any> }
@@ -574,6 +596,16 @@ export const sourceApi = skyportalApi.injectEndpoints({
         body: data,
       }),
       invalidatesTags: ["Photometry", "Spectra"],
+    }),
+    unsharePhotometry: build.mutation<
+      any,
+      { photometryID: number; groupID: number }
+    >({
+      query: ({ photometryID, groupID }) => ({
+        url: `api/photometry/${photometryID}/groups/${groupID}`,
+        method: "DELETE",
+      }),
+      invalidatesTags: ["Photometry"],
     }),
     uploadPhotometry: build.mutation<any, Record<string, any>>({
       query: (data) => ({
@@ -850,6 +882,8 @@ export const {
   useDeleteCommentOnSpectrumMutation,
   useAddAnnotationMutation,
   useDeleteAnnotationMutation,
+  useGetSourceAllocationTriggersQuery,
+  useSetSourceAllocationTriggerMutation,
   useAddSourceLabelsMutation,
   useDeleteSourceLabelsMutation,
   useSubmitFollowupRequestMutation,
@@ -860,6 +894,7 @@ export const {
   useDeleteAssignmentMutation,
   useSendAlertMutation,
   useShareDataMutation,
+  useUnsharePhotometryMutation,
   useUploadPhotometryMutation,
   useCopySourcePhotometryMutation,
   useConfirmSourceDuplicateMutation,

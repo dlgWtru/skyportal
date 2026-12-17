@@ -27,6 +27,8 @@ from typing import Any
 
 import requests
 
+from .publication_text import normalize_ascii_typography
+
 TNS_BASE_URL = "https://www.wis-tns.org"
 TNS_ASTRONOTE_WEBFORM_URL = f"{TNS_BASE_URL}/astronotes/add"
 
@@ -109,7 +111,25 @@ _ASTRONOTE_URL_RE = re.compile(
 )
 _ASTRONOTE_BIBCODE_RE = re.compile(r"\b((?:19|20)\d{2})TNSAN\.+(\d{1,4})\.{4}1[A-Z]\b")
 _SN_CLASS_TOKENS = frozenset(
-    "sn sne supernova supernovae slsn ia iax ib ibc ibn ic icn ii iib iil iin iip".split()
+    [
+        "sn",
+        "sne",
+        "supernova",
+        "supernovae",
+        "slsn",
+        "ia",
+        "iax",
+        "ib",
+        "ibc",
+        "ibn",
+        "ic",
+        "icn",
+        "ii",
+        "iib",
+        "iil",
+        "iin",
+        "iip",
+    ]
 )
 _TNS_OBJ_MENTION_RE = re.compile(r"\b(?:AT|SN)\s*(20\d{2}[a-z]{2,4})\b", re.IGNORECASE)
 
@@ -917,6 +937,12 @@ def build_astronote_template_draft(
         "keywords": _infer_astronote_keywords(facts),
         "version_notes": f"TNS AstroNote ({eff_archetype}) drafted from verified SkyPortal facts.",
         "draft_mode": "template",
+        "assistant_model": None,
+        "machine_contribution": {
+            "used_ai": False,
+            "statement": "Template TNS AstroNote generated deterministically from SkyPortal facts.",
+            "tools": [],
+        },
         "astronote_archetype": eff_archetype,
     }
 
@@ -966,7 +992,9 @@ def format_tns_astronote(
     if acknowledgments and acknowledgments.strip():
         paragraphs.append(acknowledgments.strip())
 
-    body = "\n\n".join(paragraphs).strip()
+    title = normalize_ascii_typography(title)
+    abstract = normalize_ascii_typography(abstract)
+    body = normalize_ascii_typography("\n\n".join(paragraphs).strip())
     keywords = [
         str(k).strip()
         for k in (draft.get("keywords") or _infer_astronote_keywords(facts))

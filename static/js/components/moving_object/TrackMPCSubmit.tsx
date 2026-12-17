@@ -2,11 +2,13 @@ import { useEffect, useState } from "react";
 import Alert from "@mui/material/Alert";
 import Autocomplete from "@mui/material/Autocomplete";
 import Button from "@mui/material/Button";
+import Checkbox from "@mui/material/Checkbox";
 import CircularProgress from "@mui/material/CircularProgress";
 import Dialog from "@mui/material/Dialog";
 import DialogActions from "@mui/material/DialogActions";
 import DialogContent from "@mui/material/DialogContent";
 import DialogTitle from "@mui/material/DialogTitle";
+import FormControlLabel from "@mui/material/FormControlLabel";
 import MuiLink from "@mui/material/Link";
 import MenuItem from "@mui/material/MenuItem";
 import TextField from "@mui/material/TextField";
@@ -16,6 +18,8 @@ import { showNotification } from "baselayer/components/Notifications";
 import { useAppDispatch } from "../../types/hooks";
 import { useGetSharingServicesQuery } from "../../ducks/sharingServices";
 import {
+  KnownObjectVerdict,
+  TrackLookup,
   useGetTrackMPCQuery,
   useSubmitTrackToMPCMutation,
 } from "../../ducks/moving_object_track";
@@ -26,9 +30,23 @@ interface TrackMPCSubmitProps {
   objId: string;
   survey: string;
   excludeCandids: string[];
+  doubts: string[];
+  designation: string | null;
+  knownObject: KnownObjectVerdict | null | undefined;
+  checkingKnown: boolean;
 }
 
 export const ACTIVE_STATUSES = ["pending", "processing", "submitted"];
+
+export const trackDoubts = (track: TrackLookup, excluded: string[] = []) => {
+  const doubts: string[] = [];
+  if (track.detections.filter((d) => !excluded.includes(d.candid)).length < 2)
+    doubts.push("single detection");
+  if (track.flags.length) doubts.push(`flagged ${track.flags.join(", ")}`);
+  if ((track.rms_ratio ?? 0) > 3)
+    doubts.push(`rms x${track.rms_ratio?.toFixed(1)}`);
+  return doubts;
+};
 
 const SUBMISSION_TYPES = [
   { value: "regular", label: "Regular" },
@@ -49,6 +67,10 @@ const TrackMPCSubmit = ({
   objId,
   survey,
   excludeCandids,
+  doubts: trackProblems,
+  designation,
+  knownObject,
+  checkingKnown,
 }: TrackMPCSubmitProps) => {
   const dispatch = useAppDispatch();
   const [open, setOpen] = useState(false);
@@ -58,6 +80,7 @@ const TrackMPCSubmit = ({
   const [psv, setPsv] = useState("");
   const [submissionType, setSubmissionType] =
     useState<SubmissionType>("regular");
+  const [submitAnyway, setSubmitAnyway] = useState(false);
 
   const { data: services = [], isLoading: servicesLoading } =
     useGetSharingServicesQuery(undefined, { skip: !open });
@@ -96,6 +119,18 @@ const TrackMPCSubmit = ({
 
   const edited = Boolean(preview?.psv) && psv !== preview?.psv;
 
+  let knownDoubt: string | null = null;
+  if (designation) knownDoubt = `known: ${designation}`;
+  else if (knownObject && !knownObject.verified)
+    knownDoubt = "JPL check failed";
+  else if (knownObject?.known) knownDoubt = "known to JPL";
+  const doubts = knownDoubt ? [knownDoubt, ...trackProblems] : trackProblems;
+  const jplPending = !knownObject && !designation;
+
+  useEffect(() => {
+    setSubmitAnyway(false);
+  }, [knownDoubt]);
+
   const download = () => {
     const url = URL.createObjectURL(new Blob([psv], { type: "text/plain" }));
     const link = document.createElement("a");
@@ -121,6 +156,7 @@ const TrackMPCSubmit = ({
       exclude_candids: excludeCandids,
       psv: edited ? psv : undefined,
       submission_type: submissionType,
+      known_object_reviewed: Boolean(knownDoubt),
     });
     if ("error" in result) return;
     dispatch(showNotification(`${trackId} queued for the MPC`));
@@ -129,7 +165,14 @@ const TrackMPCSubmit = ({
 
   return (
     <>
-      <Button size="small" variant="contained" onClick={() => setOpen(true)}>
+      <Button
+        size="small"
+        variant="contained"
+        onClick={() => {
+          setSubmitAnyway(false);
+          setOpen(true);
+        }}
+      >
         Submit to MPC
       </Button>
       <Dialog
@@ -216,6 +259,34 @@ const TrackMPCSubmit = ({
                   out.
                 </Alert>
               )}
+              {jplPending && (
+                <Alert severity="info">
+                  {checkingKnown
+                    ? "Waiting for JPL, this takes a few minutes"
+                    : "Not checked against JPL, reopen the vetting"}
+                </Alert>
+              )}
+              {doubts.length > 0 && (
+                <Alert
+                  severity="warning"
+                  sx={{ alignItems: "center" }}
+                  action={
+                    <FormControlLabel
+                      label="Submit anyway"
+                      control={
+                        <Checkbox
+                          size="small"
+                          color="warning"
+                          checked={submitAnyway}
+                          onChange={(e) => setSubmitAnyway(e.target.checked)}
+                        />
+                      }
+                    />
+                  }
+                >
+                  Doubtful track: {doubts.join(", ")}
+                </Alert>
+              )}
               {preview?.psv && (
                 <TextField
                   multiline
@@ -254,7 +325,12 @@ const TrackMPCSubmit = ({
               variant="contained"
               onClick={onSubmit}
               disabled={
-                !psv.trim() || isFetching || submitting || Boolean(active)
+                !psv.trim() ||
+                isFetching ||
+                submitting ||
+                Boolean(active) ||
+                jplPending ||
+                (doubts.length > 0 && !submitAnyway)
               }
             >
               {submitting ? (

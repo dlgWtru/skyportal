@@ -15,6 +15,7 @@ from skyportal_py_models.classifications import (
 )
 from sqlalchemy import func
 from sqlalchemy.orm import selectinload
+from tornado.ioloop import IOLoop
 
 from baselayer.app.access import auth_or_token, permissions
 from baselayer.app.env import load_env
@@ -32,7 +33,17 @@ from ...models import (
     User,
 )
 from ...utils.data_access import auto_classification_publishing_async
+from ...utils.sync_marker import (
+    SyncMarkerRefused,
+    assert_marker_scoped_to_link,
+    expect_marker_kind,
+    refuse_own_marker,
+    reject_edit_on_copy,
+    require_bot_for_marker,
+    resolve_sync_bot_link,
+)
 from ..base import BaseHandler
+from .followup_request import withdraw_classified_requests
 from .source_labels import add_source_labels
 
 _, cfg = load_env()
@@ -120,25 +131,50 @@ async def post_classification(data, user_id, session):
     if {g.id for g in groups} != set(group_ids):
         raise ValueError(f"Cannot find one or more groups with IDs: {group_ids}.")
 
-    classification = Classification(
-        classification=data["classification"],
-        obj_id=obj_id,
-        origin=origin,
-        probability=probability,
-        ml=ml,
-        taxonomy_id=data["taxonomy_id"],
-        author_id=user.id,
-        author_name=user.username,
-        groups=groups,
-    )
-    session.add(classification)
+    marker = data.get("sync_marker")
+    classification = None
+    if marker is not None:
+        bot_link = await resolve_sync_bot_link(session, session.user_or_token)
+        try:
+            require_bot_for_marker(marker, bot_link)
+            refuse_own_marker(marker)
+            expect_marker_kind(marker, "classification")
+            assert_marker_scoped_to_link(marker, bot_link)
+        except SyncMarkerRefused as exc:
+            raise ValueError(str(exc)) from exc
+        classification = await session.scalar(
+            sa.select(Classification).where(Classification.sync_marker == marker)
+        )
+        if classification is not None:
+            classification.classification = data["classification"]
+            classification.origin = origin
+            classification.probability = probability
+            classification.ml = ml
+            classification.taxonomy_id = data["taxonomy_id"]
 
-    if data.get("vote") is not False:
+    if classification is None:
+        classification = Classification(
+            classification=data["classification"],
+            obj_id=obj_id,
+            origin=origin,
+            probability=probability,
+            ml=ml,
+            taxonomy_id=data["taxonomy_id"],
+            author_id=user.id,
+            author_name=user.username,
+            groups=groups,
+            sync_marker=marker,
+        )
+        session.add(classification)
+
+    # Sync copies: no vote, no label. The owner instance already recorded
+    # both on its side, and we'd re-add a vote per retry.
+    if marker is None and data.get("vote") is not False:
         session.add(
             ClassificationVote(classification=classification, voter_id=user.id, vote=1)
         )
 
-    if data.get("label") is not False:
+    if marker is None and data.get("label") is not False:
         await add_source_labels(session, obj_id, group_ids, user_id)
 
     await session.commit()
@@ -154,7 +190,13 @@ async def post_classification(data, user_id, session):
 
 
 class ClassificationHandler(BaseHandler):
-    async def _queue_tns_classification_reports(self, classification_ids):
+    async def _process_new_classifications(self, classification_ids):
+        IOLoop.current().spawn_callback(
+            withdraw_classified_requests,
+            classification_ids,
+            self.associated_user_object.id,
+        )
+
         # A session of its own per classification, so a failure here neither
         # fails the request nor leaves its session unusable
         for classification_id in classification_ids:
@@ -293,7 +335,10 @@ class ClassificationHandler(BaseHandler):
         """
         ---
         summary: Post a classification
-        description: Post a classification
+        description: |
+          Post a classification. Unless it is a machine learning one, the open
+          follow-up requests and observing run assignments of the source tagged
+          for classification are withdrawn.
         tags:
           - classifications
         responses:
@@ -317,17 +362,23 @@ class ClassificationHandler(BaseHandler):
         async with self.AsyncSession() as session:
             if body.classifications is not None:
                 classification_ids = []
+                # Sync copies must not re-report to TNS: the owner already did
+                # on its side. Only queue TNS reports for locally-authored rows.
+                locally_authored_ids = []
                 for classification in body.classifications:
+                    item_data = classification.model_dump(exclude_unset=True)
                     try:
                         classification_id = await post_classification(
-                            classification.model_dump(exclude_unset=True),
+                            item_data,
                             self.associated_user_object.id,
                             session,
                         )
                     except Exception as e:
                         return self.error(f"Error posting classification: {str(e)}")
                     classification_ids.append(classification_id)
-                await self._queue_tns_classification_reports(classification_ids)
+                    if item_data.get("sync_marker") is None:
+                        locally_authored_ids.append(classification_id)
+                await self._process_new_classifications(locally_authored_ids)
                 return self.success(data={"classification_ids": classification_ids})
             else:
                 data = body.model_dump(exclude_unset=True)
@@ -338,7 +389,8 @@ class ClassificationHandler(BaseHandler):
                     )
                 except Exception as e:
                     return self.error(f"Error posting classification: {str(e)}")
-                await self._queue_tns_classification_reports([classification_id])
+                if data.get("sync_marker") is None:
+                    await self._process_new_classifications([classification_id])
                 return self.success(data={"classification_id": classification_id})
 
     @permissions(["Classify"])
@@ -374,6 +426,12 @@ class ClassificationHandler(BaseHandler):
                 return self.error(
                     f"Cannot find a classification with ID: {classification_id}."
                 )
+            if c.sync_marker is not None:
+                bot_link = await resolve_sync_bot_link(session, self.current_user)
+                try:
+                    reject_edit_on_copy(c.sync_marker, "edit", bot_link)
+                except SyncMarkerRefused as exc:
+                    return self.error(str(exc), status=403)
 
             data = body.model_dump(exclude_unset=True)
             group_ids = data.pop("group_ids", None)
@@ -473,6 +531,12 @@ class ClassificationHandler(BaseHandler):
                 return self.error(
                     f"Cannot find a classification with ID: {classification_id}."
                 )
+            if c.sync_marker is not None:
+                bot_link = await resolve_sync_bot_link(session, self.current_user)
+                try:
+                    reject_edit_on_copy(c.sync_marker, "delete", bot_link)
+                except SyncMarkerRefused as exc:
+                    return self.error(str(exc), status=403)
 
             obj_key = c.obj.internal_key
             obj_id = c.obj.id
@@ -593,6 +657,9 @@ class ObjClassificationHandler(BaseHandler):
                 .where(Classification.obj_id == obj_id)
             )
             classifications = result.unique().all()
+
+            # Sync copies are owned remotely; skip them and delete the rest.
+            classifications = [c for c in classifications if c.sync_marker is None]
 
             obj_key = None
             for c in classifications:
